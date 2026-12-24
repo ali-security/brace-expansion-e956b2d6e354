@@ -1,7 +1,25 @@
 sudo: false
 language: node_js
 node_js:
+  - "24"
   - "0.12"
   - "4"
   - "6"
   - "7"
+script:
+  - |
+    NODE_MAJOR=$(node -e 'console.log(process.versions.node.split(".")[0])')
+    if [ "$NODE_MAJOR" -ge 22 ]; then
+      npm test
+    else
+      # Skipped on the legacy legs (they run on the Node 24 leg only):
+      # redos.js is an ES module (import / node:test);
+      # cve.js (added by a security patch) uses modern syntax these Node versions cannot parse;
+      # unbound-recursion.js uses block-scoped declarations and the Node >= 16 `performance` global.
+      SKIP='redos|cve|unbound-recursion'
+      # Node 0.12 lacks String.prototype.repeat, which sequence.js calls.
+      if [ "$NODE_MAJOR" = "0" ]; then
+        SKIP="$SKIP|sequence"
+      fi
+      ./node_modules/.bin/tape $(ls test/*.js | grep -v -E "/($SKIP)\.js$")
+    fi
