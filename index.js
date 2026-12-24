@@ -33,6 +33,16 @@ var EXPANSION_MAX_LENGTH = 4000000
 // the depth at which the stack runs out.
 var EXPANSION_MAX_DEPTH = 1000
 
+// Bash keeps a quirk where a brace group followed by a comma set still expands
+// (`{a},b}`). The parser implements it by rewriting the string and restarting
+// the scan, absorbing one `}` per pass. `n` trailing braces therefore cost `n`
+// full passes over a string that itself grows by one `escClose` sentinel each
+// time - quadratic in `n`, with a ~26x constant from the sentinel's length.
+// 128KB of `'{a}' + '}'.repeat(n) + ',z}'` blocked the event loop for 27
+// seconds to produce two results. `EXPANSION_MAX_REWRITES` bounds how many
+// times the scan may restart. Real `{a},b}` input needs a handful.
+var EXPANSION_MAX_REWRITES = 1000
+
 function numeric(str) {
   return parseInt(str, 10) == str
     ? parseInt(str, 10)
@@ -125,6 +135,7 @@ function expandTop(str, options) {
   var max = options.max == null ? EXPANSION_MAX : options.max;
   var maxLength = options.maxLength == null ? EXPANSION_MAX_LENGTH : options.maxLength;
   var maxDepth = options.maxDepth == null ? EXPANSION_MAX_DEPTH : options.maxDepth;
+  var maxRewrites = options.maxRewrites == null ? EXPANSION_MAX_REWRITES : options.maxRewrites;
 
   // I don't know why Bash 4.3 does this, but it does.
   // Anything starting with {} will have the first two bytes preserved
@@ -140,7 +151,16 @@ function expandTop(str, options) {
   // Shared by every nested `expand` call: `escaped` records whether escaping
   // put any sentinel into the string, and `rewrote` whether the `{a},b}`
   // rewrite in `expand` put an `escClose` sentinel there.
-  var state = { escaped: escaped !== str, rewrote: false };
+  // `rewrites` counts how many times the `{a},b}` rewrite in `expand` has
+  // restarted a scan, bounded by `maxRewrites`. Both live here rather than in
+  // `expand`'s arguments and locals so its stack frame does not grow: the
+  // nesting depth `maxDepth` allows is sized to fit the smallest native stack.
+  var state = {
+    escaped: escaped !== str,
+    rewrote: false,
+    rewrites: 0,
+    maxRewrites: maxRewrites
+  };
   return expand(escaped, max, maxLength, maxDepth, 0, true, state).map(unescapeBraces);
 }
 
@@ -378,7 +398,10 @@ function expand(
     var isOptions = m.body.indexOf(',') >= 0;
     if (!isSequence && !isOptions) {
       // {a},b}
-      if (m.post.match(/,(?!,).*\}/)) {
+      // Each pass re-reads the whole string, so leaving the number of restarts
+      // (`state.rewrites`) unbounded is quadratic.
+      if (state.rewrites < state.maxRewrites && m.post.match(/,(?!,).*\}/)) {
+        state.rewrites++;
         str = m.pre + '{' + m.body + escClose + m.post;
         state.rewrote = true
         // The rewritten string is expanded as if it were a fresh top-level one,
